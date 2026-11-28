@@ -239,7 +239,12 @@ def train(
         resume_path = candidate if candidate.exists() else None
     if resume_path is not None and Path(resume_path).exists():
         payload = load_checkpoint(Path(resume_path), map_location=str(device))
-        model.load_state_dict(payload["model"])  # type: ignore[arg-type]
+        # 续训也要防御性剥离：用 torch.compile 训出的检查点，state_dict 的 key 带
+        # _orig_mod. 前缀。不剥掉会直接 Missing key(s) / Unexpected key(s)，
+        # 实测踩过 —— 修好保存侧之后，**老检查点仍然要能续训**，否则那轮训练白废。
+        _state = {k.removeprefix("_orig_mod."): v
+                  for k, v in payload["model"].items()}  # type: ignore[union-attr]
+        model.load_state_dict(_state)
         if payload.get("optimizer") is not None:
             optimizer.load_state_dict(payload["optimizer"])  # type: ignore[arg-type]
         elif verbose:
