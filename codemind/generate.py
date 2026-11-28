@@ -380,7 +380,10 @@ def load_runner(
         raise ValueError(f"{ckpt_path} 不是 CodeMind 检查点")
     cfg = ModelConfig.from_dict(payload["model_config"])
     model = GPT(cfg)
-    model.load_state_dict(payload["model"])
+    # 防御性剥离：早期版本用 torch.compile 训练时，state_dict 的 key 带 _orig_mod.
+    # 前缀，落盘前没剥掉，导致这类检查点读不回来（实测踩到）。
+    state = {k.removeprefix("_orig_mod."): v for k, v in payload["model"].items()}
+    model.load_state_dict(state)
 
     tok_file = tokenizer_path or (
         Path(payload["tokenizer_path"]) if payload.get("tokenizer_path") else run_dir / "tokenizer.json"

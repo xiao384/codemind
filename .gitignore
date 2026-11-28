@@ -69,3 +69,8 @@ nohup.out
 *.ppk
 .cm.tmp
 
+
+# 打包目录（含 4GB 语料）
+dist_1b/
+codemind-1b.zip
+

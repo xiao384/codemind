@@ -559,6 +559,7 @@ class GPT(nn.Module):
         state = payload.get("model") or payload.get("state_dict")
         if state is None:
             raise ValueError(f"{path} 缺少 model 权重字段")
+        state = {k.removeprefix("_orig_mod."): v for k, v in state.items()}
         model.load_state_dict(state)
         model.eval()
         return model, payload

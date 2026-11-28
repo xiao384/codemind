@@ -71,6 +71,25 @@ def restore_rng(seed: int) -> None:
 # ======================================================================================
 
 
+def _strip_compile_prefix(state: dict) -> dict:
+    """去掉 `torch.compile` 加在 state_dict key 上的 `_orig_mod.` 前缀。
+
+    ## 为什么必须做
+
+    `torch.compile(model)` 返回的是 `OptimizedModule`，它把原模型挂在
+    `_orig_mod` 属性下，于是 `state_dict()` 的 key 全部变成
+    `_orig_mod.blocks.0.attn.q_proj.weight`。
+
+    **落盘时如果不剥掉，检查点就再也读不回来** —— `load_runner` 与
+    `GPT.from_pretrained` 都按无前缀的 key 做 `load_state_dict`，
+    会直接抛 `Missing key(s) / Unexpected key(s)`。实测踩到：
+    154M 跑 36,341 步后 cb-1 无法加载检查点。
+
+    代价提醒：这个前缀只在**编译包装层**，不影响任何权重数值。
+    """
+    return {k.removeprefix("_orig_mod."): v for k, v in state.items()}
+
+
 def save_checkpoint(
     path: Path,
     model: GPT,
@@ -99,7 +118,7 @@ def save_checkpoint(
         "model_config": model_cfg.to_dict(),
         "train_config": train_cfg.to_dict(),
         # state_dict 内部按张量去重，权重共享不会导致重复存储
-        "model": model.state_dict(),
+        "model": _strip_compile_prefix(model.state_dict()),
         "tokenizer_path": tokenizer_path,
         "has_optimizer": optimizer is not None,
     }
