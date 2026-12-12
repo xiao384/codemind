@@ -189,6 +189,9 @@ box.focus();
 #: 所以 `runs/stage2/latest.pt`（训练中）不登记；要测就用它的 `best.pt`，
 #: 或者等训练结束。
 KEEP: list[tuple[str, str, str]] = [
+    # 176M / vocab 32,768：**必须配它自己的 tokenizer**，
+    # load_model 会自动优先用 <模型目录>/tokenizer.json。
+    ("models/s176-1epoch/best.pt", "176M / 32k 词表 (最强)", "cb-1 +10~14pp"),
     ("runs/_ref78mix/latest.pt", "⭐ 78M 融合版", "代码+对话（最强）"),
     ("runs/_ref78/latest.pt", "78M 纯代码", "代码 edit_sim +7.23pp"),
     ("runs/stage1/latest.pt", "20M 阶段1", "纯代码，1 epoch"),
@@ -228,8 +231,13 @@ def load_model(ckpt: str, tokenizer: str, threads: int) -> None:
         torch.set_num_threads(threads)
         from codemind.generate import load_runner
         t0 = time.perf_counter()
-        gen = load_runner(Path(ROOT / ckpt), device="cpu",
-                          tokenizer_path=Path(ROOT / tokenizer))
+        # 词表**必须跟模型配套**：176M 用 32,768 词表，其余用 4,096。
+        # 优先用检查点同目录的 tokenizer.json（导出模型时都会一起放），
+        # 找不到才退回全局的 --tokenizer。
+        ckpt_path = Path(ROOT / ckpt)
+        local_tok = ckpt_path.parent / "tokenizer.json"
+        tok_path = local_tok if local_tok.is_file() else Path(ROOT / tokenizer)
+        gen = load_runner(ckpt_path, device="cpu", tokenizer_path=tok_path)
         _state.update(gen=gen, tok=gen.tokenizer, ckpt=ckpt,
                       name=f"{Path(ckpt).name} · {sum(p.numel() for p in gen.model.parameters())/1e6:.1f}M",
                       load_s=time.perf_counter() - t0, err="")
@@ -250,7 +258,14 @@ def infer(message: str, mode: str, temperature: float, top_k: int,
     with _lock:
         if mode == "infill":
             head, _, tail = message.partition("<|hole|>")
-            raw = gen.infill(head, tail, max_new_tokens=max_new, params=params)
+            # 模型只学会 25~30% 的情况主动收尾（cb-1 实测），其余会一路写下去、
+            # 把后面的代码整段"续写"出来。用停止序列在**结构边界**截断，
+            # 比单纯限制 max_new_tokens 更准确（不会切断正常的函数体内部换行）。
+            raw = gen.infill(
+                head, tail, max_new_tokens=max_new, params=params,
+                stop_sequences=("\n\ndef ", "\n\nclass ", "\n\nimport ",
+                                "\n\nfrom ", "\n\n# ", "\ndef ", "\nclass "),
+            )
             hist = None
         elif mode == "complete":
             raw = gen.complete(message, max_new_tokens=max_new, params=params)
@@ -352,8 +367,28 @@ class Handler(BaseHTTPRequestHandler):
                 # 实测踩过：修完 global 之后，整个 /api/chat 与 /api/load 全部 500。
                 _history.clear()
                 _history.extend(r["history"])
-            out = {"reply": r["raw"], "raw": r["raw"], "mode": mode,
-                   "gen_chars": len(r["raw"]), "seconds": r["seconds"],
+            # 特殊 token（如 `<|endoftext|>`）不该出现在用户看到的回复里。
+            # 生成层的 `GEN` 用的是原始 id 流，特殊 token 会被忠实解码出来；
+            # 界面上看到 `<|endoftext|>` 会让"主动收尾率"这个能力显得像 bug。
+            import re as _re
+            _clean = _re.sub(r"<\|[^|>]*\|>", "", r["raw"])
+
+            # 重复行折叠：模型在"输入不合法 / 上下文不足"时会 mode collapse，
+            # 实测出现过 `print("\n")` 连写 24 行。这里把连续重复行压成一行 + 计数，
+            # **不隐藏问题**（计数还在），但界面不再被刷屏。
+            _lines, _out, _i = _clean.split("\n"), [], 0
+            while _i < len(_lines):
+                _j = _i
+                while _j + 1 < len(_lines) and _lines[_j + 1] == _lines[_i]:
+                    _j += 1
+                _n = _j - _i + 1
+                _out.append(_lines[_i] if _n == 1
+                            else f"{_lines[_i]}    # ⚠️ 此行重复 {_n} 次（mode collapse）")
+                _i = _j + 1
+            _clean = "\n".join(_out)
+
+            out = {"reply": _clean, "raw": r["raw"], "mode": mode,
+                   "gen_chars": len(_clean), "seconds": r["seconds"],
                    "temperature": req.get("temperature", 0.0)}
         except Exception as exc:                                # noqa: BLE001
             out = {"error": f"{type(exc).__name__}: {exc}"}
